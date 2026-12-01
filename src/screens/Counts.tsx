@@ -502,11 +502,19 @@ function CountsWorkspace({ audit, user }: { audit: KountAudit; user: AccessEntry
     }
   };
 
-  const editEntryQty = async (entryId: string, newQty: number) => {
+  // Through kount_set_count, the phones' own edit, not a raw UPDATE: it refuses when the row moved
+  // since this screen loaded it (a phone added to it a moment ago) instead of overwriting that count,
+  // and it applies Kount's rule server-side — counters while Count 1 is open, managers and corporate
+  // for as long as the audit is live (review and Count 2 included).
+  const editEntryQty = async (entryId: string, newQty: number, expectedQty: number) => {
     if (isReadOnly) return;
     if (!Number.isFinite(newQty) || newQty < 0) return;
-    const { error } = await supabase.from('kount_entries').update({ qty: newQty }).eq('id', entryId);
-    if (error) alert('Update failed: ' + error.message);
+    const { data, error } = await supabase.rpc('kount_set_count', { p_entry_id: entryId, p_new_qty: newQty, p_expected_qty: expectedQty });
+    if (error) { alert('Update failed: ' + error.message); return; }
+    const res = data as { conflict?: boolean; entry?: { qty?: number | string } } | null;
+    if (res?.conflict) {
+      alert(`Not saved: this count changed to ${res.entry?.qty ?? 'a new number'} while you were editing (a phone added to it). Check the row and edit it again.`);
+    }
   };
 
   const moveEntryZone = async (entryId: string, zone: string) => {
@@ -528,20 +536,34 @@ function CountsWorkspace({ audit, user }: { audit: KountAudit; user: AccessEntry
     if (!isAdminish || isReadOnly) return;
     const next = PHASE_NEXT[audit.count_phase];
     if (!next) return;
-    // Closing Count 1 from the desktop does NOT build kount_recounts — only
-    // the phone's close flow generates the recount list. Keep the action
-    // available (corporate may need it) but make sure it's informed.
-    const recountWarning = next === 'review'
-      ? '\n\nWARNING: advancing from the desktop will NOT generate the recount list — ' +
-        'that only happens when the counting manager closes Count 1 on the phone. ' +
-        'Count 2 will start without a recount list.\n\nProceed anyway?'
-      : '';
-    if (!confirm(`Advance audit to "${phaseLabel(next)}"? Counters will see the change immediately.${recountWarning}`)) return;
+    // Count 1 closes through kount_close_count1, as on the phone: it checks the caller is a manager,
+    // stamps count1_closed_at, computes the variance and builds the recount list. The old direct
+    // UPDATE did none of that, so a desktop close left Count 2 with no recount list.
+    if (audit.count_phase === 'count1') {
+      if (!confirm(`Close Count 1 for ${audit.venue_name}? Counters will see the change immediately.\n\nThis computes the variance and builds the recount list, the same as closing on the phone.`)) return;
+      const { data, error } = await supabase.rpc('kount_close_count1', { p_audit_id: audit.id });
+      if (error) { alert('Close Count 1 failed: ' + error.message); return; }
+      const res = data as { avt_error?: string | null } | null;
+      if (res?.avt_error) {
+        alert(`Count 1 is closed, but the variance could not be computed yet (${res.avt_error}). It is retried automatically each day.`);
+      }
+      return;
+    }
+    if (!confirm(`Advance audit to "${phaseLabel(next)}"? Counters will see the change immediately.`)) return;
     const patch: Partial<KountAudit> = { count_phase: next };
-    if (next === 'count2') patch.count1_closed_at = new Date().toISOString();
     if (next === 'final')  patch.count2_closed_at = new Date().toISOString();
     const { error } = await supabase.from('kount_audits').update(patch).eq('id', audit.id);
-    if (error) alert('Phase change failed: ' + error.message);
+    if (error) { alert('Phase change failed: ' + error.message); return; }
+    // count1_closed_at is stamped when Count 1 closes. Only fill it here for an audit closed before
+    // that was true (null): overwriting it would move the end of this audit's variance window.
+    if (next === 'count2') {
+      const { error: stampErr } = await supabase
+        .from('kount_audits')
+        .update({ count1_closed_at: new Date().toISOString() })
+        .eq('id', audit.id)
+        .is('count1_closed_at', null);
+      if (stampErr) console.warn('count1_closed_at stamp failed:', stampErr.message);
+    }
   };
 
   const submitAudit = async () => {
@@ -1289,7 +1311,7 @@ function EntriesTable({
   currentZone: string;
   canEdit: boolean;
   canDelete: boolean;
-  onEditQty: (id: string, qty: number) => Promise<void>;
+  onEditQty: (id: string, qty: number, expected: number) => Promise<void>;
   onMoveZone: (id: string, zone: string) => Promise<void>;
   onDelete: (e: KountEntry) => Promise<void>;
 }) {
@@ -1373,7 +1395,7 @@ function EntryRow({
   zones: string[];
   canEdit: boolean;
   canDelete: boolean;
-  onEditQty: (id: string, qty: number) => Promise<void>;
+  onEditQty: (id: string, qty: number, expected: number) => Promise<void>;
   onMoveZone: (id: string, zone: string) => Promise<void>;
   onDelete: (e: KountEntry) => Promise<void>;
 }) {
@@ -1400,7 +1422,8 @@ function EntryRow({
       return;
     }
     if (v === entry.qty) return;
-    await onEditQty(entry.id, v);
+    // the number this row showed: kount_set_count refuses if the stored one has moved since
+    await onEditQty(entry.id, v, entry.qty);
   };
 
   return (
