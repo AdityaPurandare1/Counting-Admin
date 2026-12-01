@@ -403,24 +403,23 @@ function AuditDetail({ auditId, user, onClosed }: { auditId: string; user: Acces
     onClosed();
   };
 
+  // kount_close_count1, as on the phone and on Counts: checks the caller is a manager, stamps
+  // count1_closed_at, computes the variance and builds the recount list. The old direct UPDATE did
+  // none of that, so a desktop close started Count 2 with no recount list.
   const closeCount1 = async () => {
     if (!audit || closing) return;
-    // Closing from the desktop does NOT build kount_recounts — only the
-    // phone's close flow generates the recount list. Keep the action
-    // available (corporate may need it) but make sure it's informed.
     if (!confirm(
       `Close Count 1 for ${audit.join_code} (${audit.venue_name})?\n\n` +
-      'WARNING: closing from the desktop will NOT generate the recount list — ' +
-      'that only happens when the counting manager closes Count 1 on the phone. ' +
-      'Count 2 will start without a recount list.\n\nProceed anyway?'
+      'This computes the variance and builds the recount list, the same as closing on the phone.'
     )) return;
     setClosing(true);
-    const { error } = await supabase
-      .from('kount_audits')
-      .update({ count_phase: 'review', count1_closed_at: new Date().toISOString() })
-      .eq('id', audit.id);
+    const { data, error } = await supabase.rpc('kount_close_count1', { p_audit_id: audit.id });
     setClosing(false);
     if (error) { alert('Close Count 1 failed: ' + error.message); return; }
+    const res = data as { avt_error?: string | null } | null;
+    if (res?.avt_error) {
+      alert(`Count 1 is closed, but the variance could not be computed yet (${res.avt_error}). It is retried automatically.`);
+    }
     onClosed();
   };
 

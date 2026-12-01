@@ -421,7 +421,9 @@ function CountsWorkspace({ audit, user }: { audit: KountAudit; user: AccessEntry
   }) => {
     if (isReadOnly) { alert('Audit is not active'); return; }
     const item = payload.item;
-    const itemName = item ? item.name : payload.customName.trim();
+    // trimmed either way: kount_add_count trims the name it merges on, so an untrimmed catalog name
+    // here would stop the 23505 merge below from finding this row
+    const itemName = (item ? item.name : payload.customName).trim();
     if (!itemName) { alert('Item name required'); return; }
     if (!payload.zone) { alert('Pick a zone first'); return; }
 
@@ -462,38 +464,24 @@ function CountsWorkspace({ audit, user }: { audit: KountAudit; user: AccessEntry
     if (error) {
       // 23505 = the merge-key unique index (audit_id, zone, lower(item_name)
       // when item_id is null, is_recount) — the item was already counted in
-      // this zone. Mirror the phone's merge semantics: add the qty onto the
-      // existing row instead of surfacing a raw duplicate-key error.
+      // this zone. Add the qty onto the existing row the way the phones do:
+      // kount_add_count adds in ONE statement (insert ... on conflict on that
+      // same key do update qty = qty + delta). The old read-then-write merge
+      // lost a phone's addition that landed between the read and the write.
       if (error.code === '23505') {
-        // ilike with % and _ escaped = exact case-insensitive name match,
-        // same comparison the lower(item_name) index key uses.
-        const namePattern = itemName.replace(/[\\%_]/g, ch => '\\' + ch);
-        const { data: dupes, error: findErr } = await supabase
-          .from('kount_entries')
-          .select('id,qty,item_name')
-          .eq('audit_id', audit.id)
-          .eq('zone', payload.zone)
-          .eq('is_recount', false)
-          .ilike('item_name', namePattern)
-          .limit(1);
-        const existing = (dupes ?? [])[0] as { id: string; qty: number; item_name: string } | undefined;
-        if (findErr || !existing) {
-          alert(
-            `"${itemName}" was already counted in ${payload.zone}, but the existing entry ` +
-            `could not be found to merge into${findErr ? ' (' + findErr.message + ')' : ''}.\n\n` +
-            `Refresh and edit the existing row in the entries table instead.`
-          );
-          return;
-        }
-        const mergedQty = Number(existing.qty) + payload.qty;
-        const { error: updErr } = await supabase
-          .from('kount_entries')
-          .update({ qty: mergedQty })
-          .eq('id', existing.id);
-        if (updErr) { alert('Merge failed: ' + updErr.message); return; }
+        const extra = {
+          method: payload.method,
+          counted_by_name: user.name,
+          category: item?.category ?? null,
+          ...(payload.issue !== 'none' ? { issue: payload.issue } : {}),
+          ...(payload.issueNotes.trim() ? { issue_notes: payload.issueNotes.trim() } : {}),
+        };
+        const { data: merged, error: addErr } = await supabase.rpc('kount_add_count', { p_audit_id: audit.id, p_zone: payload.zone, p_item_id: null, p_master_item_id: item?.id ?? null, p_item_name: itemName, p_delta: payload.qty, p_client_entry_id: `desk-${crypto.randomUUID()}`, p_extra: extra });
+        if (addErr) { alert('Merge failed: ' + addErr.message); return; }
+        const row = merged as { qty?: number | string; item_name?: string } | null;
         alert(
-          `"${existing.item_name}" was already counted in ${payload.zone} — ` +
-          `added ${payload.qty} onto the existing entry (now ${mergedQty}).`
+          `"${row?.item_name ?? itemName}" was already counted in ${payload.zone} — ` +
+          `added ${payload.qty} onto the existing entry (now ${row?.qty ?? 'updated'}).`
         );
         return;
       }
@@ -549,9 +537,11 @@ function CountsWorkspace({ audit, user }: { audit: KountAudit; user: AccessEntry
       }
       return;
     }
+    // Count 2 -> final is the Count 2 close, which submits (submitAudit / kount_close_count2). A raw flip
+    // to 'final' left the audit active in a phase nothing can close.
+    if (next === 'final') { await submitAudit(); return; }
     if (!confirm(`Advance audit to "${phaseLabel(next)}"? Counters will see the change immediately.`)) return;
     const patch: Partial<KountAudit> = { count_phase: next };
-    if (next === 'final')  patch.count2_closed_at = new Date().toISOString();
     const { error } = await supabase.from('kount_audits').update(patch).eq('id', audit.id);
     if (error) { alert('Phase change failed: ' + error.message); return; }
     // count1_closed_at is stamped when Count 1 closes. Only fill it here for an audit closed before
@@ -568,6 +558,22 @@ function CountsWorkspace({ audit, user }: { audit: KountAudit; user: AccessEntry
 
   const submitAudit = async () => {
     if (!isAdminish || isReadOnly) return;
+    // Once Count 1 has closed, submitting is the Count 2 close: kount_close_count2 checks the caller is a
+    // manager, refuses while recounts are pending, stamps count2_closed_at and RECOMPUTES the variance.
+    // The recompute matters: closing Count 1 wrote an interim report, and the daily job only fills audits
+    // with none, so a raw submit here would have left the Count 1 numbers as the final variance.
+    if (audit.count_phase === 'review' || audit.count_phase === 'count2') {
+      if (!confirm('Close Count 2 and submit this audit? Counters will be locked out of further edits.')) return;
+      const { data, error } = await supabase.rpc('kount_close_count2', { p_audit_id: audit.id });
+      if (error) { alert('Submit failed: ' + error.message); return; }
+      const res = data as { avt_error?: string | null } | null;
+      if (res?.avt_error) {
+        alert(`The audit is submitted, but the final variance could not be computed (${res.avt_error}). Recompute it from Variance once the cause is fixed.`);
+      }
+      return;
+    }
+    // Still in Count 1: finalize without a Count 2 (no interim report exists yet, so the daily job
+    // computes the variance after this).
     if (!confirm('Submit this audit as final? Counters will be locked out of further edits.')) return;
     const now = new Date().toISOString();
     const patch: Partial<KountAudit> = {
@@ -1401,6 +1407,10 @@ function EntryRow({
 }) {
   const [qtyDraft, setQtyDraft] = useState<string>('');
   const [editing, setEditing] = useState(false);
+  // The number on screen when editing began. Realtime keeps updating entry.qty underneath the draft,
+  // so reading it at blur would hand kount_set_count the phone's new number as "expected" and the
+  // edit would overwrite the phone's addition — the exact case the check exists to stop.
+  const shownQty = useRef<number>(Number(entry.qty));
   // Brief note when a typed value is refused, so the revert isn't silent.
   const [qtyNote, setQtyNote] = useState<string | null>(null);
   useEffect(() => {
@@ -1421,9 +1431,9 @@ function EntryRow({
       setQtyDraft(String(entry.qty));
       return;
     }
-    if (v === entry.qty) return;
-    // the number this row showed: kount_set_count refuses if the stored one has moved since
-    await onEditQty(entry.id, v, entry.qty);
+    if (v === shownQty.current) return;
+    // the number this row showed when editing began: kount_set_count refuses if the stored one has moved since
+    await onEditQty(entry.id, v, shownQty.current);
   };
 
   return (
@@ -1445,7 +1455,7 @@ function EntryRow({
           <input
             type="number" step="0.25" min="0"
             value={qtyDraft}
-            onFocus={() => setEditing(true)}
+            onFocus={() => { shownQty.current = Number(entry.qty); setEditing(true); }}
             onChange={e => setQtyDraft(e.target.value)}
             onBlur={() => void commit()}
             onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
